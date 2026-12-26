@@ -496,17 +496,33 @@ public final class ReservationService {
     }
 
     private Uni<Void> change(UUID tenantId, UUID reservationId, java.util.function.BiFunction<Reservation, BookingRules, Uni<Void>> action) {
+        if (transactionRunner != null) {
+            // Resolve the immutable routing key outside the transaction, then reload the
+            // aggregate inside it. Never mutate an object read before the transaction began.
+            return load(tenantId, reservationId).flatMap(initial ->
+                    rulesPort.rulesFor(tenantId, initial.facilityId()).flatMap(rules ->
+                            ConflictRetry.run(MAX_ATTEMPTS, () -> transactionRunner.execute(context ->
+                                    context.reservations().find(tenantId, ReservationId.of(reservationId))
+                                            .flatMap(found -> {
+                                                Reservation current = found.orElseThrow(() ->
+                                                        new NoSuchElementException("Reservation not found: " + reservationId));
+                                                if (!current.facilityId().equals(initial.facilityId())) {
+                                                    return Uni.createFrom().failure(new IllegalStateException(
+                                                            "Reservation facility changed during mutation"));
+                                                }
+                                                return action.apply(current, rules)
+                                                        .flatMap(ignored -> context.reservations().save(tenantId, current))
+                                                        .flatMap(ignored -> publishEvents(context.events(), tenantId, current));
+                                            })
+                            )))
+                    );
+        }
         return ConflictRetry.run(MAX_ATTEMPTS, () ->
                 load(tenantId, reservationId).flatMap(r ->
                         rulesPort.rulesFor(tenantId, r.facilityId()).flatMap(rules ->
                                 action.apply(r, rules).flatMap(x ->
-                                        executeMutationTransaction(context ->
-                                                        context.reservations().save(tenantId, r)
-                                                                .flatMap(y -> publishEvents(context.events(), tenantId, r)),
-                                                () -> uow.execute(() ->
-                                                        reservations.save(tenantId, r)
-                                                                .flatMap(y -> publishEvents(tenantId, r)))
-                                        )
+                                        uow.execute(() -> reservations.save(tenantId, r)
+                                                .flatMap(y -> publishEvents(tenantId, r)))
                                 )
                         )
                 )
@@ -515,6 +531,27 @@ public final class ReservationService {
 
     private <T> Uni<T> changeWithLedger(UUID tenantId, UUID reservationId,
                                        TriFunction<Reservation, AvailabilityLedger, BookingRules, Uni<T>> action) {
+        if (transactionRunner != null) {
+            return load(tenantId, reservationId).flatMap(initial ->
+                    rulesPort.rulesFor(tenantId, initial.facilityId()).flatMap(rules ->
+                            ConflictRetry.run(MAX_ATTEMPTS, () -> transactionRunner.execute(context ->
+                                    context.reservations().find(tenantId, ReservationId.of(reservationId))
+                                            .flatMap(found -> {
+                                                Reservation current = found.orElseThrow(() ->
+                                                        new NoSuchElementException("Reservation not found: " + reservationId));
+                                                LocalDate day = current.startsAt().atZone(rules.zone()).toLocalDate();
+                                                Instant now = clock.now();
+                                                return context.ledgers().findOrCreate(tenantId, current.facilityId(), day, now)
+                                                        .flatMap(ledger -> action.apply(current, ledger, rules)
+                                                                .flatMap(result -> context.reservations().save(tenantId, current)
+                                                                        .flatMap(ignored -> context.ledgers().save(tenantId, ledger))
+                                                                        .flatMap(ignored -> publishEvents(context.events(),
+                                                                                tenantId, current, ledger))
+                                                                        .map(ignored -> result)));
+                                            })
+                            )))
+                    );
+        }
         return ConflictRetry.run(MAX_ATTEMPTS, () ->
                 load(tenantId, reservationId).flatMap(r ->
                         rulesPort.rulesFor(tenantId, r.facilityId()).flatMap(rules -> {
@@ -522,17 +559,10 @@ public final class ReservationService {
                             final var now = clock.now();
                             return ledgers.findOrCreate(tenantId, r.facilityId(), day, now).flatMap(ledger ->
                                     action.apply(r, ledger, rules).flatMap(result ->
-                                            executeMutationTransaction(context ->
-                                                            context.reservations().save(tenantId, r)
-                                                                    .flatMap(x -> context.ledgers().save(tenantId, ledger))
-                                                                    .flatMap(x -> publishEvents(context.events(), tenantId, r, ledger))
-                                                                    .map(x -> result),
-                                                    () -> uow.execute(() ->
-                                                            reservations.save(tenantId, r)
-                                                                    .flatMap(x -> ledgers.save(tenantId, ledger))
-                                                                    .flatMap(x -> publishEvents(tenantId, r, ledger))
-                                                                    .map(x -> result))
-                                            )
+                                            uow.execute(() -> reservations.save(tenantId, r)
+                                                    .flatMap(x -> ledgers.save(tenantId, ledger))
+                                                    .flatMap(x -> publishEvents(tenantId, r, ledger))
+                                                    .map(x -> result))
                                     )
                             );
                         })
