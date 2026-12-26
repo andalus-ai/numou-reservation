@@ -71,6 +71,10 @@ The in-memory adapter is for tests/local development. It cannot establish Postgr
 
 The PostgreSQL repositories are connection-bound. Construct them from the same transaction-scoped SQL connection inside the transaction runner. Do not let them escape that callback, open independent pool connections for individual writes, or publish to Kafka inside the database transaction.
 
+Mutation commands must reload the reservation aggregate from the transaction context before applying lifecycle changes. Commands that also release or change allocations must acquire the ledger lock through that same context before mutating the ledger. A pre-transaction read may be used only to resolve immutable routing information (such as the facility needed to load policy); it is never the object that gets mutated or persisted. Revalidate that routing information against the aggregate reloaded in the transaction.
+
+Rescheduling across two service days must acquire both facility/day ledger locks in a deterministic day order, then update the reservation and both ledgers before commit. This prevents opposite-direction reschedules from acquiring the same pair of locks in reverse order and deadlocking.
+
 A local transaction cannot make remote resource, payment, or notification services atomic. For cross-service work, use explicit workflow/saga steps, outbox/inbox delivery, idempotent commands, and compensations where required.
 
 ## Concurrency and availability
