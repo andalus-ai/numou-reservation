@@ -394,7 +394,11 @@ public final class ReservationService {
     }
 
     public Uni<Void> reschedule(UUID tenantId, UUID reservationId, Instant newStart, int newPartySize) {
+        Objects.requireNonNull(newStart, "newStart");
         final var newParty = PartySize.of(newPartySize);
+        if (transactionRunner != null) {
+            return rescheduleWithinTransaction(tenantId, reservationId, newStart, newParty);
+        }
         return ConflictRetry.run(MAX_ATTEMPTS, () ->
                 load(tenantId, reservationId).flatMap(r ->
                         rulesPort.rulesFor(tenantId, r.facilityId()).flatMap(rules ->
@@ -447,6 +451,78 @@ public final class ReservationService {
                                             })
                                     );
                                 })
+                        )
+                )
+        );
+    }
+
+    private Uni<Void> rescheduleWithinTransaction(UUID tenantId, UUID reservationId,
+                                                  Instant newStart, PartySize newParty) {
+        return load(tenantId, reservationId).flatMap(initial ->
+                rulesPort.rulesFor(tenantId, initial.facilityId()).flatMap(rules ->
+                        resourceDirectory.resourcesFor(tenantId, initial.facilityId()).flatMap(resources ->
+                                ConflictRetry.run(MAX_ATTEMPTS, () -> transactionRunner.execute(context ->
+                                        context.reservations().find(tenantId, ReservationId.of(reservationId))
+                                                .flatMap(found -> {
+                                                    Reservation current = found.orElseThrow(() ->
+                                                            new NoSuchElementException("Reservation not found: " + reservationId));
+                                                    if (!current.facilityId().equals(initial.facilityId())) {
+                                                        return Uni.createFrom().failure(new IllegalStateException(
+                                                                "Reservation facility changed during reschedule"));
+                                                    }
+                                                    LocalDate oldDay = current.startsAt().atZone(rules.zone()).toLocalDate();
+                                                    LocalDate newDay = newStart.atZone(rules.zone()).toLocalDate();
+                                                    Instant now = clock.now();
+                                                    if (oldDay.equals(newDay)) {
+                                                        return context.ledgers().findOrCreate(tenantId, current.facilityId(),
+                                                                        oldDay, now)
+                                                                .flatMap(ledger -> {
+                                                                    ledger.release(current.id(), now);
+                                                                    if (!ledger.canAccommodate(newParty, newStart, rules, resources)) {
+                                                                        return Uni.createFrom().failure(
+                                                                                new SlotUnavailableException(newParty.value(), newStart));
+                                                                    }
+                                                                    current.reschedule(newStart, newParty, rules, now);
+                                                                    var allocation = ledger.allocate(current.id(), newParty,
+                                                                            newStart, rules, resources, now);
+                                                                    current.assignResources(allocation.resourceIds(), now);
+                                                                    return context.reservations().save(tenantId, current)
+                                                                            .flatMap(ignored -> context.ledgers().save(tenantId, ledger))
+                                                                            .flatMap(ignored -> publishEvents(context.events(),
+                                                                                    tenantId, current, ledger));
+                                                                });
+                                                    }
+                                                    LocalDate firstDay = oldDay.isBefore(newDay) ? oldDay : newDay;
+                                                    LocalDate secondDay = oldDay.isBefore(newDay) ? newDay : oldDay;
+                                                    return context.ledgers().findOrCreate(tenantId, current.facilityId(),
+                                                                    firstDay, now)
+                                                            .flatMap(first -> context.ledgers().findOrCreate(tenantId,
+                                                                    current.facilityId(), secondDay, now)
+                                                                    .flatMap(second -> {
+                                                                        AvailabilityLedger oldLedger =
+                                                                                oldDay.equals(firstDay) ? first : second;
+                                                                        AvailabilityLedger newLedger =
+                                                                                newDay.equals(firstDay) ? first : second;
+                                                                        if (!newLedger.canAccommodate(newParty, newStart,
+                                                                                rules, resources)) {
+                                                                            return Uni.createFrom().failure(
+                                                                                    new SlotUnavailableException(newParty.value(), newStart));
+                                                                        }
+                                                                        oldLedger.release(current.id(), now);
+                                                                        current.reschedule(newStart, newParty, rules, now);
+                                                                        var allocation = newLedger.allocate(current.id(),
+                                                                                newParty, newStart, rules, resources, now);
+                                                                        current.assignResources(allocation.resourceIds(), now);
+                                                                        return context.reservations().save(tenantId, current)
+                                                                                .flatMap(ignored -> context.ledgers().save(
+                                                                                        tenantId, oldLedger))
+                                                                                .flatMap(ignored -> context.ledgers().save(
+                                                                                        tenantId, newLedger))
+                                                                                .flatMap(ignored -> publishEvents(context.events(),
+                                                                                        tenantId, current, oldLedger, newLedger));
+                                                                    }));
+                                                })
+                                ))
                         )
                 )
         );
