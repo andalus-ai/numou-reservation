@@ -102,5 +102,18 @@ class ReservationServiceTransactionRunnerTest {
         assertThat(legacyReservations.allOf(tenant)).isEmpty();
         assertThat(transactionEvents.get()).isPositive().isEqualTo(eventCountAfterCreate);
         assertThat(legacyEvents).hasValue(0);
+
+        // Mutations must reload the aggregate and ledger from the transaction-scoped context,
+        // not mutate the service's legacy repositories outside the transaction.
+        service.cancel(tenant, UUID.fromString(created.id()), "customer request", true)
+                .await().indefinitely();
+
+        assertThat(transactionCalls).hasValue(4);
+        assertThat(transactionReservations.allOf(tenant))
+                .extracting(reservation -> reservation.status().name())
+                .containsExactly("CANCELLED");
+        assertThat(legacyReservations.allOf(tenant)).isEmpty();
+        assertThat(transactionEvents.get()).isGreaterThan(eventCountAfterCreate);
+        assertThat(legacyEvents).hasValue(0);
     }
 }
