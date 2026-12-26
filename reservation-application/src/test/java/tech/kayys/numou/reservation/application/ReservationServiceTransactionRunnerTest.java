@@ -105,7 +105,7 @@ class ReservationServiceTransactionRunnerTest {
 
         // Mutations must reload the aggregate and ledger from the transaction-scoped context,
         // not mutate the service's legacy repositories outside the transaction.
-        service.cancel(tenant, UUID.fromString(created.id()), "customer request", true)
+        service.cancel(tenant, created.id(), "customer request", true)
                 .await().indefinitely();
 
         assertThat(transactionCalls).hasValue(4);
