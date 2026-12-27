@@ -25,10 +25,15 @@ and database timestamp. The unique key
 `(tenant_id, event_id, request_id)` provides a durable idempotency boundary for
 operator commands.
 
-The audit row references the existing outbox event. It does not duplicate the
-event payload or create a new event identity. A successful requeue resets the
-delivery attempt counter so the configured relay retry budget can be applied
-again; the previous count remains in the audit row.
+Migration `V3__reservation_outbox_recovery_audit_integrity.sql` strengthens the
+schema contract: the audit row's `(tenant_id, event_id)` pair must reference the
+same tenant-owned outbox row, and PostgreSQL rejects updates and deletes to the
+audit table. This makes the documented append-only and tenant-association rules
+database-enforced rather than conventions left to application code.
+
+The audit row does not duplicate the event payload or create a new event identity.
+A successful requeue resets the delivery attempt counter so the configured relay
+retry budget can be applied again; the previous count remains in the audit row.
 
 ## Required transaction algorithm
 
@@ -57,7 +62,7 @@ already-published event. Tenant scoping is required on every read and write.
   event ID.
 - Recovery is an explicit operator action; there is no automatic replay endpoint.
 - Audit records are append-only evidence and must not be updated or deleted by
-  application code.
+  application code; the V3 database trigger enforces this for ordinary SQL roles.
 
 ## Verification gates
 
