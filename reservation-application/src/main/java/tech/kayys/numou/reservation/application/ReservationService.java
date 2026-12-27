@@ -567,7 +567,15 @@ public final class ReservationService {
     // ---- Helpers ----
 
     private Uni<Reservation> load(UUID tenantId, UUID reservationId) {
-        return reservations.find(tenantId, ReservationId.of(reservationId))
+        ReservationId id = ReservationId.of(reservationId);
+        if (transactionRunner != null) {
+            // The transaction runner owns the authoritative persistence path when configured.
+            // Use it for routing reads too; legacy repositories may be intentionally non-persistent.
+            return transactionRunner.execute(context -> context.reservations().find(tenantId, id)
+                    .map(opt -> opt.orElseThrow(() ->
+                            new NoSuchElementException("Reservation not found: " + reservationId))));
+        }
+        return reservations.find(tenantId, id)
                 .map(opt -> opt.orElseThrow(() -> new NoSuchElementException("Reservation not found: " + reservationId)));
     }
 

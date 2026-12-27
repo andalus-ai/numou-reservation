@@ -34,6 +34,15 @@ The daily ledger's unique `(tenant_id, facility_id, ledger_day)` constraint hand
 first-creation races. Locking that row serializes allocations for the same facility/day,
 provided the caller performs find/allocate/save in the same database transaction.
 
+## Application mutation routing
+
+When a PostgreSQL `ReservationTransactionRunner` is configured, even the preliminary
+reservation read used to resolve immutable routing data (such as facility ID) must use
+the runner's transaction-scoped repository. The subsequent mutation must reload the
+aggregate again inside its write transaction before applying domain behavior. Legacy
+repositories may remain constructor dependencies for compatibility, but must not be
+treated as authoritative in this composition.
+
 ## Remaining production gates
 
 These classes are connection-bound persistence adapters, but the existing application
