@@ -4,9 +4,10 @@
 
 The PostgreSQL integration tests are opt-in contract tests. They exercise the real PostgreSQL adapter and, where applicable, the application service with transaction-bound repositories. They are intentionally excluded from the default fast unit-test run.
 
-The reservation repository is checked out as a sibling of the Numou workspace's `core/` directory. Its parent POM resolves from `../core/pom.xml`. From the Numou workspace root, first install the shared framework parent POM, then the Foundation artifacts, and finally run the focused Reservation reactor:
+The reservation repository is checked out as a sibling of the Numou workspace's `core/` directory. Its parent POM resolves from `../core/pom.xml`. From the Numou workspace root, install the shared Maven parent, the framework POM, and the Foundation artifacts before running the focused Reservation reactor:
 
 ```bash
+mvn -B -ntp -f core/parent/pom.xml -N install
 mvn -B -ntp -f core/pom.xml -N install
 mvn -B -ntp -f core/foundation/pom.xml install
 mvn -B -ntp -f numou-reservation/pom.xml \
@@ -14,9 +15,9 @@ mvn -B -ntp -f numou-reservation/pom.xml \
   -am -Ppg-integration test
 ```
 
-The first command installs the `numou-framework` aggregator POM required as the parent of the extracted Reservation repository. The Foundation reactor depends on that parent but does not install it as a reactor artifact when built independently.
+The first command installs `numou-parent`, which is the parent of the Core framework POM. The second installs `numou-framework`, which is the parent of the extracted Reservation repository. The Foundation reactor installs the shared domain and application artifacts consumed by Reservation.
 
-The PostgreSQL integration workflow performs these steps on every pull request and push to `main`. It checks out the current Numou workspace and this repository in the expected sibling layout, starts an isolated PostgreSQL service, installs the framework parent and Foundation reactor, and runs the same focused Reservation test profile. Maven test reports are uploaded even when tests fail.
+The PostgreSQL integration workflow performs these steps on every pull request and push to `main`. It checks out the current Numou workspace and this repository in the expected sibling layout, starts an isolated PostgreSQL service, installs both shared Maven parent POMs and the Foundation reactor, and runs the same focused Reservation test profile. Maven test reports are uploaded even when tests fail.
 
 For local execution, use Maven 3.9+ and JDK 21. The repository does not contain its own `mvnw`; use the workspace's canonical wrapper only if one is actually present at the workspace root. Do not run `./mvnw` from inside this standalone repository unless that file exists there. The integration suite must use a disposable PostgreSQL database, never a developer or production database.
 
@@ -45,8 +46,8 @@ The tests apply the production V1 migration to the test database. They use isola
 
 A test being present is not evidence that it has passed. Record the exact Maven command, JDK version, Maven version, PostgreSQL version, and CI run for the commit under review. The default Surefire configuration excludes `*IntegrationTest.java`; omitting `-Ppg-integration` does not run this contract suite.
 
-The concurrency tests exercise same-key idempotency, same-day allocation contention, stale aggregate-version rejection, concurrent cancellation, and opposite-direction cross-day rescheduling. The cross-day test verifies allocation transfer for both reservations; it is a regression test for the chronological lock-order implementation, not a substitute for repeated stress testing under production-like contention. The outbox relay suite separately covers retry delay, expired lease recovery, stable event-ID redelivery after a publish/ack gap, dead-letter transition, and concurrent pollers. Further lifecycle hardening should cover concurrent completion and repeated contention under production-like load.
+The concurrency tests exercise same-key idempotency, same-day allocation contention, stale aggregate-version rejection, duplicate cancellation, duplicate completion, check-in-versus-cancellation, reschedule-versus-cancellation, and opposite-direction cross-day rescheduling. The cross-day test verifies allocation transfer for both reservations; it is a regression test for the chronological lock-order implementation, not a substitute for repeated stress testing under production-like contention. The outbox relay suite separately covers retry delay, expired lease recovery, stable event-ID redelivery after a publish/ack gap, dead-letter transition, and concurrent pollers. Cancellation and completion are intentionally not tested as a direct race from one starting state: the domain permits cancellation only for upcoming reservations and completion only after admission/check-in. The check-in-versus-cancellation test covers mutually exclusive transitions from CONFIRMED; the duplicate-completion test starts from CHECKED_IN. These are regression scenarios, not substitutes for repeated stress testing under production-like contention.
 
-The PostgreSQL tests cover tenant isolation for idempotency keys, direct reservation/ledger UUID lookups and updates, and application-service lifecycle commands. The service-level test verifies that a tenant cannot cancel, complete, or reschedule another tenant's reservation even when it knows the reservation UUID, and that these rejected commands do not mutate the owner's reservation, ledger, or outbox. These integration checks validate tenant propagation through the current service and persistence boundary; they do not replace authorization checks at the API boundary. Cross-day lock-order regression coverage is tracked separately in the open cross-day rescheduling PR.
+The PostgreSQL tests cover tenant isolation for idempotency keys, direct reservation/ledger UUID lookups and updates, and application-service lifecycle commands. The service-level test verifies that a tenant cannot cancel, complete, or reschedule another tenant's reservation even when it knows the reservation UUID, and that these rejected commands do not mutate the owner's reservation, ledger, or outbox. These integration checks validate tenant propagation through the current service and persistence boundary; they do not replace authorization checks at the API boundary.
 
 Do not declare production readiness until the workspace reactor build and this PostgreSQL profile pass in CI, the production migration strategy is exercised independently, and the host composition guarantees that reservation, ledger, idempotency, and outbox writes share one transaction-bound connection.
