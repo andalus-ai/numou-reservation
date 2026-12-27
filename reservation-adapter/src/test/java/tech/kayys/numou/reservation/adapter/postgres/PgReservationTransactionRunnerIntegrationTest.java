@@ -132,6 +132,36 @@ class PgReservationTransactionRunnerIntegrationTest {
     }
 
     @Test
+    void identicalIdempotencyKeysAreIsolatedAcrossTenants() {
+        UUID tenantA = UUID.randomUUID();
+        UUID tenantB = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        String sharedKey = "tenant-scoped-" + UUID.randomUUID();
+        String fingerprint = "e".repeat(64);
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        PgReservationTransactionRunner runner = transactionRunner();
+
+        var tenantAResult = saveIdempotently(runner, tenantA, sharedKey, fingerprint,
+                candidate(facilityId, now)).await().indefinitely();
+        var tenantBResult = saveIdempotently(runner, tenantB, sharedKey, fingerprint,
+                candidate(facilityId, now)).await().indefinitely();
+
+        assertEquals(true, tenantAResult.created());
+        assertEquals(true, tenantBResult.created());
+        assertNotEquals(tenantAResult.reservation().id(), tenantBResult.reservation().id());
+        assertEquals(1L, countIdempotency(tenantA, sharedKey));
+        assertEquals(1L, countIdempotency(tenantB, sharedKey));
+        assertEquals(1L, countReservationId(tenantA, tenantAResult.reservation().id().value()));
+        assertEquals(1L, countReservationId(tenantB, tenantBResult.reservation().id().value()));
+
+        UUID missingTenant = UUID.randomUUID();
+        var hidden = runner.execute(context -> context.reservations()
+                .findByIdempotencyKey(missingTenant, sharedKey)).await().indefinitely();
+        assertEquals(java.util.Optional.empty(), hidden,
+                "a tenant without the key must not observe another tenant's reservation");
+    }
+
+    @Test
     void concurrentOverlappingBookingsCannotAllocateTheSameResourceTwice() {
         UUID tenantId = UUID.randomUUID();
         FacilityId facilityId = FacilityId.of(UUID.randomUUID());
@@ -300,7 +330,7 @@ class PgReservationTransactionRunnerIntegrationTest {
         return pool.preparedQuery("""
                 SELECT count(*) AS total FROM reservation_outbox_event WHERE event_id = $1
                 """).execute(Tuple.of(eventId)).await().indefinitely()
-                .iterator().next().getInteger("total");
+                .iterator().next().getLong("total");
     }
 
     private static final class DeliberateRollbackException extends RuntimeException { }
