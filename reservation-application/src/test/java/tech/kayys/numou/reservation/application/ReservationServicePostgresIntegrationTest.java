@@ -112,6 +112,71 @@ class ReservationServicePostgresIntegrationTest {
         assertEquals(2L, outboxAfterCreate, "confirmed booking persists requested and confirmed domain events");
     }
 
+    @Test
+    void concurrentCancellationTransitionsReservationAndReleasesAllocationOnlyOnce() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        Instant startsAt = LocalDateTime.of(2026, 10, 30, 14, 0)
+                .atZone(ZoneId.of("Asia/Jakarta")).toInstant();
+        BookableResource resource = new BookableResource(
+                ResourceId.generate(), "Concurrent cancellation resource", 1, 2, Set.of(), Set.of());
+        BookingRules rules = new BookingRules(
+                ZoneId.of("Asia/Jakarta"), 1, 10, 30,
+                Duration.ofMinutes(30), Duration.ofMinutes(60), Duration.ofMinutes(15),
+                Map.of(2, Duration.ofMinutes(60)),
+                30, Money.of(100_000, "IDR"),
+                Duration.ofHours(24), Money.of(50_000, "IDR"),
+                Duration.ofMinutes(15), Duration.ofMinutes(15),
+                Map.of(DayOfWeek.FRIDAY, List.of(
+                        new OperatingWindow("Day", LocalTime.of(8, 0), LocalTime.of(22, 0),
+                                LocalTime.of(20, 0)))));
+        BookingRulesPort rulesPort = (tenant, facility) -> Uni.createFrom().item(rules);
+        ResourceDirectoryPort directory = (tenant, facility) -> Uni.createFrom().item(List.of(resource));
+        DomainClock clock = () -> now;
+        UnitOfWork legacyUnitOfWork = new UnitOfWork() {
+            @Override
+            public <R> Uni<R> execute(Supplier<Uni<R>> work) {
+                return work.get();
+            }
+        };
+        DomainEventSink legacyEvents = (tenant, events) -> Uni.createFrom().voidItem();
+        PgReservationTransactionRunner runner = new PgReservationTransactionRunner(
+                pool, connection -> new PgReservationOutboxEventSink(connection));
+        ReservationService service = new ReservationService(
+                new InMemoryReservationRepositories.Reservations(),
+                new InMemoryReservationRepositories.Ledgers(),
+                directory, rulesPort, legacyUnitOfWork, legacyEvents, clock, runner);
+
+        ReservationView created = service.bookWithConstraints(
+                tenantId, facilityId,
+                new CustomerContact("Concurrent Guest", "+6281112233", "concurrent@example.com"),
+                2, startsAt, Duration.ofMinutes(60), Set.of(), BookingSource.WEB,
+                "concurrent cancellation", Set.of(), null).await().indefinitely();
+
+        Uni<Boolean> first = service.cancel(tenantId, created.id(), "guest request", false)
+                .map(outcome -> true)
+                .onFailure().recoverWithItem(false);
+        Uni<Boolean> second = service.cancel(tenantId, created.id(), "guest request", false)
+                .map(outcome -> true)
+                .onFailure().recoverWithItem(false);
+        var results = Uni.combine().all().unis(first, second).asTuple().await().indefinitely();
+
+        assertEquals(1, (results.getItem1() ? 1 : 0) + (results.getItem2() ? 1 : 0),
+                "exactly one concurrent cancellation should perform the state transition");
+        assertEquals(1L, countReservationStatus(tenantId, created.id(), "CANCELLED"));
+        assertEquals(0L, countLedgerAllocations(tenantId, facilityId,
+                startsAt.atZone(rules.zone()).toLocalDate()));
+    }
+
+    private long countReservationStatus(UUID tenantId, UUID reservationId, String status) {
+        return pool.preparedQuery("""
+                SELECT count(*) AS total FROM reservation_record
+                 WHERE tenant_id = $1 AND reservation_id = $2 AND snapshot->>'status' = $3
+                """).execute(Tuple.of(tenantId, reservationId, status)).await().indefinitely()
+                .iterator().next().getLong("total");
+    }
+
     private long count(String table, UUID tenantId) {
         // The table name is a constant at the call site, never user input.
         return pool.preparedQuery("SELECT count(*) AS total FROM " + table + " WHERE tenant_id = $1")
