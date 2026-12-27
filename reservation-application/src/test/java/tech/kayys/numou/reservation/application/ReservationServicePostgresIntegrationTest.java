@@ -27,6 +27,7 @@ import java.util.*;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Opt-in application-level contract test. Unlike the adapter tests, this drives the real
@@ -239,6 +240,77 @@ class ReservationServicePostgresIntegrationTest {
                 "the Saturday reservation must be allocated on Friday");
         assertEquals(1L, countLedgerAllocations(tenantId, facilityId, friday));
         assertEquals(1L, countLedgerAllocations(tenantId, facilityId, saturday));
+    }
+
+    @Test
+    void anotherTenantCannotCancelCompleteOrRescheduleReservationThroughService() {
+        UUID ownerTenantId = UUID.randomUUID();
+        UUID otherTenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        ZoneId zone = ZoneId.of("Asia/Jakarta");
+        Instant startsAt = LocalDateTime.of(2026, 10, 30, 14, 0).atZone(zone).toInstant();
+        LocalDate ownerDay = startsAt.atZone(zone).toLocalDate();
+        LocalDate attemptedDestinationDay = ownerDay.plusDays(1);
+        BookableResource resource = new BookableResource(
+                ResourceId.generate(), "Tenant isolation resource", 1, 2, Set.of(), Set.of());
+        BookingRules rules = new BookingRules(
+                zone, 1, 10, 30,
+                Duration.ofMinutes(30), Duration.ofMinutes(60), Duration.ofMinutes(15),
+                Map.of(2, Duration.ofMinutes(60)),
+                30, Money.of(100_000, "IDR"),
+                Duration.ofHours(24), Money.of(50_000, "IDR"),
+                Duration.ofMinutes(15), Duration.ofMinutes(15),
+                Map.of(DayOfWeek.FRIDAY, List.of(
+                        new OperatingWindow("Day", LocalTime.of(8, 0), LocalTime.of(22, 0),
+                                LocalTime.of(20, 0)))));
+        BookingRulesPort rulesPort = (tenant, facility) -> Uni.createFrom().item(rules);
+        ResourceDirectoryPort directory = (tenant, facility) -> Uni.createFrom().item(List.of(resource));
+        DomainClock clock = () -> now;
+        UnitOfWork legacyUnitOfWork = new UnitOfWork() {
+            @Override
+            public <R> Uni<R> execute(Supplier<Uni<R>> work) {
+                return work.get();
+            }
+        };
+        DomainEventSink legacyEvents = (tenant, events) -> Uni.createFrom().voidItem();
+        PgReservationTransactionRunner runner = new PgReservationTransactionRunner(
+                pool, connection -> new PgReservationOutboxEventSink(connection));
+        ReservationService service = new ReservationService(
+                new InMemoryReservationRepositories.Reservations(),
+                new InMemoryReservationRepositories.Ledgers(),
+                directory, rulesPort, legacyUnitOfWork, legacyEvents, clock, runner);
+
+        ReservationView created = service.bookWithConstraints(
+                ownerTenantId, facilityId,
+                new CustomerContact("Tenant Owner Guest", "+6281112233", "tenant-owner@example.com"),
+                2, startsAt, Duration.ofMinutes(60), Set.of(), BookingSource.WEB,
+                "application tenant isolation", Set.of()).await().indefinitely();
+        long ownerOutboxBefore = countOutbox(ownerTenantId);
+
+        assertThrows(NoSuchElementException.class,
+                () -> service.cancel(otherTenantId, created.id(), "unauthorized", false)
+                        .await().indefinitely(),
+                "a foreign tenant must not cancel a reservation by guessing its UUID");
+        assertThrows(NoSuchElementException.class,
+                () -> service.complete(otherTenantId, created.id()).await().indefinitely(),
+                "a foreign tenant must not complete a reservation by guessing its UUID");
+        assertThrows(NoSuchElementException.class,
+                () -> service.reschedule(otherTenantId, created.id(),
+                        startsAt.plus(Duration.ofDays(1)), 2).await().indefinitely(),
+                "a foreign tenant must not reschedule a reservation by guessing its UUID");
+
+        ReservationView ownerAfter = service.booking(ownerTenantId, created.id()).await().indefinitely();
+        assertEquals(created.status(), ownerAfter.status(),
+                "failed foreign-tenant lifecycle commands must leave the owner reservation unchanged");
+        assertEquals(1L, countLedgerAllocations(ownerTenantId, facilityId, ownerDay),
+                "the owner's original allocation must remain present");
+        assertEquals(0L, countLedgerAllocations(ownerTenantId, facilityId, attemptedDestinationDay),
+                "a foreign reschedule must not create or populate the destination ledger");
+        assertEquals(ownerOutboxBefore, countOutbox(ownerTenantId),
+                "foreign-tenant lifecycle attempts must not emit owner outbox events");
+        assertEquals(0L, count("reservation_record", otherTenantId),
+                "the foreign tenant must not gain a reservation record");
     }
 
     private long countLedgerReservationAllocation(UUID tenantId, UUID facilityId, LocalDate day,
