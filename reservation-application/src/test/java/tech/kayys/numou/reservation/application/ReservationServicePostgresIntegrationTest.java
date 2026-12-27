@@ -169,6 +169,90 @@ class ReservationServicePostgresIntegrationTest {
                 startsAt.atZone(rules.zone()).toLocalDate()));
     }
 
+    @Test
+    void oppositeDirectionCrossDayReschedulesAcquireLedgersInStableOrder() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        ZoneId zone = ZoneId.of("Asia/Jakarta");
+        Instant fridayFourteen = LocalDateTime.of(2026, 10, 30, 14, 0).atZone(zone).toInstant();
+        Instant fridaySixteen = LocalDateTime.of(2026, 10, 30, 16, 0).atZone(zone).toInstant();
+        Instant saturdayFourteen = LocalDateTime.of(2026, 10, 31, 14, 0).atZone(zone).toInstant();
+        Instant saturdaySixteen = LocalDateTime.of(2026, 10, 31, 16, 0).atZone(zone).toInstant();
+        LocalDate friday = fridayFourteen.atZone(zone).toLocalDate();
+        LocalDate saturday = saturdayFourteen.atZone(zone).toLocalDate();
+        BookableResource resource = new BookableResource(
+                ResourceId.generate(), "Cross-day reschedule resource", 1, 2, Set.of(), Set.of());
+        OperatingWindow serviceWindow = new OperatingWindow(
+                "Day", LocalTime.of(8, 0), LocalTime.of(22, 0), LocalTime.of(20, 0));
+        BookingRules rules = new BookingRules(
+                zone, 1, 10, 30,
+                Duration.ofMinutes(30), Duration.ofMinutes(60), Duration.ofMinutes(15),
+                Map.of(2, Duration.ofMinutes(60)),
+                30, Money.of(100_000, "IDR"),
+                Duration.ofHours(24), Money.of(50_000, "IDR"),
+                Duration.ofMinutes(15), Duration.ofMinutes(15),
+                Map.of(DayOfWeek.FRIDAY, List.of(serviceWindow),
+                        DayOfWeek.SATURDAY, List.of(serviceWindow)));
+        BookingRulesPort rulesPort = (tenant, facility) -> Uni.createFrom().item(rules);
+        ResourceDirectoryPort directory = (tenant, facility) -> Uni.createFrom().item(List.of(resource));
+        DomainClock clock = () -> now;
+        UnitOfWork legacyUnitOfWork = new UnitOfWork() {
+            @Override
+            public <R> Uni<R> execute(Supplier<Uni<R>> work) {
+                return work.get();
+            }
+        };
+        DomainEventSink legacyEvents = (tenant, events) -> Uni.createFrom().voidItem();
+        PgReservationTransactionRunner runner = new PgReservationTransactionRunner(
+                pool, connection -> new PgReservationOutboxEventSink(connection));
+        ReservationService service = new ReservationService(
+                new InMemoryReservationRepositories.Reservations(),
+                new InMemoryReservationRepositories.Ledgers(),
+                directory, rulesPort, legacyUnitOfWork, legacyEvents, clock, runner);
+
+        ReservationView fridayReservation = service.bookWithConstraints(
+                tenantId, facilityId,
+                new CustomerContact("Friday Guest", "+6281112233", "friday@example.com"),
+                2, fridayFourteen, Duration.ofMinutes(60), Set.of(), BookingSource.WEB,
+                "cross-day lock ordering", Set.of()).await().indefinitely();
+        ReservationView saturdayReservation = service.bookWithConstraints(
+                tenantId, facilityId,
+                new CustomerContact("Saturday Guest", "+6281112244", "saturday@example.com"),
+                2, saturdaySixteen, Duration.ofMinutes(60), Set.of(), BookingSource.WEB,
+                "cross-day lock ordering", Set.of()).await().indefinitely();
+
+        // Both transactions need Friday and Saturday. Starting in opposite directions
+        // exercises the deterministic chronological lock order in rescheduleWithinTransaction.
+        Uni<Void> fridayToSaturday = service.reschedule(tenantId, fridayReservation.id(), saturdayFourteen, 2);
+        Uni<Void> saturdayToFriday = service.reschedule(tenantId, saturdayReservation.id(), fridaySixteen, 2);
+        Uni.combine().all().unis(fridayToSaturday, saturdayToFriday).discardItems()
+                .await().indefinitely();
+
+        assertEquals(0L, countLedgerReservationAllocation(tenantId, facilityId, friday, fridayReservation.id()),
+                "the Friday reservation must be removed from its original ledger");
+        assertEquals(1L, countLedgerReservationAllocation(tenantId, facilityId, saturday, fridayReservation.id()),
+                "the Friday reservation must be allocated on Saturday");
+        assertEquals(0L, countLedgerReservationAllocation(tenantId, facilityId, saturday, saturdayReservation.id()),
+                "the Saturday reservation must be removed from its original ledger");
+        assertEquals(1L, countLedgerReservationAllocation(tenantId, facilityId, friday, saturdayReservation.id()),
+                "the Saturday reservation must be allocated on Friday");
+        assertEquals(1L, countLedgerAllocations(tenantId, facilityId, friday));
+        assertEquals(1L, countLedgerAllocations(tenantId, facilityId, saturday));
+    }
+
+    private long countLedgerReservationAllocation(UUID tenantId, UUID facilityId, LocalDate day,
+                                                   UUID reservationId) {
+        return pool.preparedQuery("""
+                SELECT count(*) AS total
+                  FROM reservation_availability_ledger ledger
+                  CROSS JOIN LATERAL jsonb_array_elements(ledger.snapshot->'allocations') allocation
+                 WHERE ledger.tenant_id = $1 AND ledger.facility_id = $2 AND ledger.ledger_day = $3
+                   AND allocation->>'reservationId' = $4
+                """).execute(Tuple.of(tenantId, facilityId, day, reservationId.toString()))
+                .await().indefinitely().iterator().next().getLong("total");
+    }
+
     private long countReservationStatus(UUID tenantId, UUID reservationId, String status) {
         return pool.preparedQuery("""
                 SELECT count(*) AS total FROM reservation_record
