@@ -195,6 +195,55 @@ class PgReservationTransactionRunnerIntegrationTest {
     }
 
     @Test
+    void reservationAndLedgerIdsAreIsolatedAcrossTenants() {
+        UUID tenantA = UUID.randomUUID();
+        UUID tenantB = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        PgReservationTransactionRunner runner = transactionRunner();
+
+        Reservation reservation = candidate(facilityId, now);
+        runner.execute(context -> context.reservations().save(tenantA, reservation))
+                .await().indefinitely();
+
+        var invisibleReservation = runner.execute(context ->
+                context.reservations().find(tenantB, reservation.id())).await().indefinitely();
+        assertEquals(java.util.Optional.empty(), invisibleReservation,
+                "a known reservation UUID must not reveal another tenant's reservation");
+        assertThrows(PgReservationRepository.OptimisticReservationWriteException.class,
+                () -> runner.execute(context -> context.reservations().save(tenantB, reservation))
+                        .await().indefinitely(),
+                "a tenant-scoped update with a foreign reservation UUID must affect no row");
+
+        Reservation tenantAReservation = runner.execute(context ->
+                context.reservations().find(tenantA, reservation.id()).map(found -> found.orElseThrow()))
+                .await().indefinitely();
+        assertEquals(reservation.storedVersion(), tenantAReservation.storedVersion(),
+                "the foreign-tenant update must not change the owner's aggregate version");
+
+        LocalDate ledgerDay = LocalDate.of(2026, 10, 30);
+        AvailabilityLedger ledger = runner.execute(context ->
+                context.ledgers().findOrCreate(tenantA, FacilityId.of(facilityId), ledgerDay, now)
+                        .flatMap(created -> context.ledgers().save(tenantA, created).replaceWith(created)))
+                .await().indefinitely();
+
+        var invisibleLedger = runner.execute(context ->
+                context.ledgers().find(tenantB, ledger.id())).await().indefinitely();
+        assertEquals(java.util.Optional.empty(), invisibleLedger,
+                "a known ledger UUID must not reveal another tenant's availability ledger");
+        assertThrows(PgReservationRepository.OptimisticReservationWriteException.class,
+                () -> runner.execute(context -> context.ledgers().save(tenantB, ledger))
+                        .await().indefinitely(),
+                "a tenant-scoped ledger update with a foreign ledger UUID must affect no row");
+
+        AvailabilityLedger tenantALedger = runner.execute(context ->
+                context.ledgers().find(tenantA, ledger.id()).map(found -> found.orElseThrow()))
+                .await().indefinitely();
+        assertEquals(ledger.storedVersion(), tenantALedger.storedVersion(),
+                "the foreign-tenant ledger update must not change the owner's aggregate version");
+    }
+
+    @Test
     void concurrentOverlappingBookingsCannotAllocateTheSameResourceTwice() {
         UUID tenantId = UUID.randomUUID();
         FacilityId facilityId = FacilityId.of(UUID.randomUUID());
