@@ -333,10 +333,8 @@ class ReservationServicePostgresIntegrationTest {
                 "the original day must not retain a cancelled reservation");
         assertEquals(0L, countLedgerAllocations(tenantId, facilityId, saturday.atZone(zone).toLocalDate()),
                 "a successful reschedule followed by cancellation must release the destination allocation too");
-        assertTrue(results.getItem1() || !results.getItem1(),
-                "reschedule may succeed before cancellation or be rejected after cancellation");
-        assertTrue(countOutbox(tenantId) == 3L || countOutbox(tenantId) == 4L,
-                "the outbox contains booking and cancellation events, plus rescheduling only if it committed");
+        assertEquals(results.getItem1() ? 4L : 3L, countOutbox(tenantId),
+                "the outbox includes the reschedule event only when that transaction committed");
     }
 
     private ReservationService lifecycleService(BookingRules rules, BookableResource resource, DomainClock clock) {
