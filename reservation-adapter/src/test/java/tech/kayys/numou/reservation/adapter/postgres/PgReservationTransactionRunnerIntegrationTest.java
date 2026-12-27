@@ -162,6 +162,39 @@ class PgReservationTransactionRunnerIntegrationTest {
     }
 
     @Test
+    void staleReservationAggregateVersionCannotOverwriteConcurrentUpdate() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        Reservation initial = candidate(facilityId, now);
+        PgReservationTransactionRunner runner = transactionRunner();
+
+        runner.execute(context -> context.reservations().save(tenantId, initial))
+                .await().indefinitely();
+
+        Reservation firstSnapshot = runner.execute(context -> context.reservations()
+                .find(tenantId, initial.id()).map(found -> found.orElseThrow()))
+                .await().indefinitely();
+        Reservation staleSnapshot = runner.execute(context -> context.reservations()
+                .find(tenantId, initial.id()).map(found -> found.orElseThrow()))
+                .await().indefinitely();
+
+        assertEquals(firstSnapshot.storedVersion(), staleSnapshot.storedVersion());
+        runner.execute(context -> context.reservations().save(tenantId, firstSnapshot))
+                .await().indefinitely();
+
+        assertThrows(PgReservationRepository.OptimisticReservationWriteException.class,
+                () -> runner.execute(context -> context.reservations().save(tenantId, staleSnapshot))
+                        .await().indefinitely(),
+                "a stale aggregate snapshot must not overwrite a newer committed version");
+
+        Reservation persisted = runner.execute(context -> context.reservations()
+                .find(tenantId, initial.id()).map(found -> found.orElseThrow()))
+                .await().indefinitely();
+        assertEquals(firstSnapshot.storedVersion(), persisted.storedVersion());
+    }
+
+    @Test
     void concurrentOverlappingBookingsCannotAllocateTheSameResourceTwice() {
         UUID tenantId = UUID.randomUUID();
         FacilityId facilityId = FacilityId.of(UUID.randomUUID());
