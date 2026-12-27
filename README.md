@@ -15,7 +15,7 @@ Numou Reservation is a domain-neutral capability for reserving finite resources 
 | `reservation-runtime-quarkus` | Optional Quarkus scheduler and Kafka outbox publisher composition | Mandatory runtime dependencies in core modules |
 | `bom` | Dependency version alignment for consumers | Runtime behavior |
 
-See [Architecture and ownership](docs/architecture.md) for dependency direction, invariants, and integration rules.
+See [Architecture and ownership](docs/architecture.md) for dependency direction, invariants, and integration rules. See [PostgreSQL integration verification](docs/postgres-integration-verification.md) for the opt-in database-backed contract suite and its remaining gates.
 
 ## Core concepts
 
