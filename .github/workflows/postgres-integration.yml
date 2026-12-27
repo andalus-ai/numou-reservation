@@ -1,0 +1,86 @@
+name: Reservation PostgreSQL integration
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reservation-postgres-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres-integration:
+    name: Reservation Maven and PostgreSQL contract tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: reservation
+          POSTGRES_USER: reservation
+          POSTGRES_PASSWORD: reservation
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U reservation -d reservation"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      QUARKUS_DATASOURCE_REACTIVE_URL: postgresql://localhost:5432/reservation
+      QUARKUS_DATASOURCE_USERNAME: reservation
+      QUARKUS_DATASOURCE_PASSWORD: reservation
+    steps:
+      - name: Check out Numou workspace
+        uses: actions/checkout@v4
+        with:
+          repository: andalus-ai/numu
+          ref: main
+          path: workspace
+
+      - name: Check out Reservation capability
+        uses: actions/checkout@v4
+        with:
+          path: workspace/numou-reservation
+
+      - name: Set up JDK 21 and Maven cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: |
+            workspace/core/**/pom.xml
+            workspace/numou-reservation/**/pom.xml
+
+      - name: Install shared Numou framework parent
+        working-directory: workspace
+        run: mvn -B -ntp -f core/pom.xml -N install
+
+      - name: Install shared Foundation reactor
+        working-directory: workspace
+        run: mvn -B -ntp -f core/foundation/pom.xml install
+
+      - name: Run Reservation unit and PostgreSQL integration tests
+        working-directory: workspace
+        run: >-
+          mvn -B -ntp
+          -f numou-reservation/pom.xml
+          -pl reservation-adapter,reservation-application
+          -am -Ppg-integration test
+
+      - name: Upload Maven test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reservation-maven-test-reports
+          path: workspace/numou-reservation/**/target/surefire-reports/**
+          if-no-files-found: warn
+          retention-days: 14
