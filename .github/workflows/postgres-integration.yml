@@ -60,7 +60,11 @@ jobs:
             workspace/core/**/pom.xml
             workspace/numou-reservation/**/pom.xml
 
-      - name: Install shared Numou framework parent
+      - name: Install shared Numou Maven parent
+        working-directory: workspace
+        run: mvn -B -ntp -f core/parent/pom.xml -N install
+
+      - name: Install shared Numou framework POM
         working-directory: workspace
         run: mvn -B -ntp -f core/pom.xml -N install
 
