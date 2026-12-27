@@ -60,6 +60,10 @@ jobs:
             workspace/core/**/pom.xml
             workspace/numou-reservation/**/pom.xml
 
+      - name: Install shared Numou framework parent
+        working-directory: workspace
+        run: mvn -B -ntp -f core/pom.xml -N install
+
       - name: Install shared Foundation reactor
         working-directory: workspace
         run: mvn -B -ntp -f core/foundation/pom.xml install
