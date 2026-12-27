@@ -303,12 +303,16 @@ class ReservationServicePostgresIntegrationTest {
         ReservationView ownerAfter = service.booking(ownerTenantId, created.id()).await().indefinitely();
         assertEquals(created.status(), ownerAfter.status(),
                 "failed foreign-tenant lifecycle commands must leave the owner reservation unchanged");
+        assertEquals(created.startsAt(), ownerAfter.startsAt(),
+                "a foreign reschedule must not change the owner reservation start time");
         assertEquals(1L, countLedgerAllocations(ownerTenantId, facilityId, ownerDay),
                 "the owner's original allocation must remain present");
         assertEquals(0L, countLedgerAllocations(ownerTenantId, facilityId, attemptedDestinationDay),
                 "a foreign reschedule must not create or populate the destination ledger");
         assertEquals(ownerOutboxBefore, countOutbox(ownerTenantId),
                 "foreign-tenant lifecycle attempts must not emit owner outbox events");
+        assertEquals(0L, countOutbox(otherTenantId),
+                "foreign-tenant lifecycle attempts must not emit events in the caller tenant");
         assertEquals(0L, count("reservation_record", otherTenantId),
                 "the foreign tenant must not gain a reservation record");
     }
