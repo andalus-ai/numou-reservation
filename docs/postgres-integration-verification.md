@@ -4,16 +4,19 @@
 
 The PostgreSQL integration tests are opt-in contract tests. They exercise the real PostgreSQL adapter and, where applicable, the application service with transaction-bound repositories. They are intentionally excluded from the default fast unit-test run.
 
-The reservation repository is checked out as a sibling of the Numou workspace's `core/` directory. Its parent POM resolves from `../core/pom.xml`. From the Numou workspace root, install the shared Foundation artifacts and run the focused Reservation reactor:
+The reservation repository is checked out as a sibling of the Numou workspace's `core/` directory. Its parent POM resolves from `../core/pom.xml`. From the Numou workspace root, first install the shared framework parent POM, then the Foundation artifacts, and finally run the focused Reservation reactor:
 
 ```bash
+mvn -B -ntp -f core/pom.xml -N install
 mvn -B -ntp -f core/foundation/pom.xml install
 mvn -B -ntp -f numou-reservation/pom.xml \
   -pl reservation-adapter,reservation-application \
   -am -Ppg-integration test
 ```
 
-The PostgreSQL integration workflow performs these steps on every pull request and push to `main`. It checks out the current Numou workspace and this repository in the expected sibling layout, starts an isolated PostgreSQL service, installs the Foundation reactor, and runs the same focused Reservation test profile. Maven test reports are uploaded even when tests fail.
+The first command installs the `numou-framework` aggregator POM required as the parent of the extracted Reservation repository. The Foundation reactor depends on that parent but does not install it as a reactor artifact when built independently.
+
+The PostgreSQL integration workflow performs these steps on every pull request and push to `main`. It checks out the current Numou workspace and this repository in the expected sibling layout, starts an isolated PostgreSQL service, installs the framework parent and Foundation reactor, and runs the same focused Reservation test profile. Maven test reports are uploaded even when tests fail.
 
 For local execution, use Maven 3.9+ and JDK 21. The repository does not contain its own `mvnw`; use the workspace's canonical wrapper only if one is actually present at the workspace root. Do not run `./mvnw` from inside this standalone repository unless that file exists there. The integration suite must use a disposable PostgreSQL database, never a developer or production database.
 
