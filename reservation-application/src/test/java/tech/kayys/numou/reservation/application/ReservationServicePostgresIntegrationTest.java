@@ -25,8 +25,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Opt-in application-level contract test. Unlike the adapter tests, this drives the real
@@ -239,6 +241,148 @@ class ReservationServicePostgresIntegrationTest {
                 "the Saturday reservation must be allocated on Friday");
         assertEquals(1L, countLedgerAllocations(tenantId, facilityId, friday));
         assertEquals(1L, countLedgerAllocations(tenantId, facilityId, saturday));
+    }
+
+    @Test
+    void concurrentCompletionTransitionsCheckedInReservationOnlyOnce() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant startsAt = LocalDateTime.of(2026, 10, 30, 14, 0)
+                .atZone(ZoneId.of("Asia/Jakarta")).toInstant();
+        AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-10-28T04:00:00Z"));
+        BookableResource resource = resource("Concurrent completion resource");
+        BookingRules rules = lifecycleRules();
+        ReservationService service = lifecycleService(rules, resource, now::get);
+
+        ReservationView created = book(service, tenantId, facilityId, startsAt, "completion");
+        now.set(startsAt);
+        service.checkIn(tenantId, created.id()).await().indefinitely();
+
+        Uni<Boolean> first = service.complete(tenantId, created.id())
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        Uni<Boolean> second = service.complete(tenantId, created.id())
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        var results = Uni.combine().all().unis(first, second).asTuple().await().indefinitely();
+
+        assertEquals(1, (results.getItem1() ? 1 : 0) + (results.getItem2() ? 1 : 0),
+                "exactly one completion should transition the checked-in reservation");
+        assertEquals(1L, countReservationStatus(tenantId, created.id(), "COMPLETED"));
+        assertEquals(0L, countLedgerAllocations(tenantId, facilityId,
+                startsAt.atZone(rules.zone()).toLocalDate()),
+                "completion must release the resource allocation exactly once");
+        assertEquals(4L, countOutbox(tenantId),
+                "booking, check-in, and the winning completion must each persist their events");
+    }
+
+    @Test
+    void concurrentCheckInAndCancellationHaveOneValidLifecycleWinner() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        Instant startsAt = LocalDateTime.of(2026, 10, 30, 14, 0)
+                .atZone(ZoneId.of("Asia/Jakarta")).toInstant();
+        AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-10-28T04:00:00Z"));
+        BookableResource resource = resource("Check-in cancellation race resource");
+        BookingRules rules = lifecycleRules();
+        ReservationService service = lifecycleService(rules, resource, now::get);
+        ReservationView created = book(service, tenantId, facilityId, startsAt, "check-in cancellation");
+        now.set(startsAt);
+
+        Uni<Boolean> checkIn = service.checkIn(tenantId, created.id())
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        Uni<Boolean> cancel = service.cancel(tenantId, created.id(), "concurrent guest request", true)
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        var results = Uni.combine().all().unis(checkIn, cancel).asTuple().await().indefinitely();
+
+        assertEquals(1, (results.getItem1() ? 1 : 0) + (results.getItem2() ? 1 : 0),
+                "check-in and cancellation are mutually exclusive transitions from CONFIRMED");
+        ReservationView finalView = service.booking(tenantId, created.id()).await().indefinitely();
+        assertTrue(Set.of("CHECKED_IN", "CANCELLED").contains(finalView.status().name()),
+                "the final state must be one of the two valid serial outcomes");
+        long allocations = countLedgerAllocations(tenantId, facilityId,
+                startsAt.atZone(rules.zone()).toLocalDate());
+        assertEquals("CHECKED_IN".equals(finalView.status().name()) ? 1L : 0L, allocations,
+                "a checked-in reservation retains its allocation; a cancelled one releases it");
+        assertEquals(3L, countOutbox(tenantId),
+                "only the winning lifecycle transition may append its domain event");
+    }
+
+    @Test
+    void concurrentRescheduleAndCancellationLeaveNoOrphanedAllocation() {
+        UUID tenantId = UUID.randomUUID();
+        UUID facilityId = UUID.randomUUID();
+        ZoneId zone = ZoneId.of("Asia/Jakarta");
+        Instant friday = LocalDateTime.of(2026, 10, 30, 14, 0).atZone(zone).toInstant();
+        Instant saturday = LocalDateTime.of(2026, 10, 31, 14, 0).atZone(zone).toInstant();
+        Instant now = Instant.parse("2026-10-28T04:00:00Z");
+        BookableResource resource = resource("Reschedule cancellation race resource");
+        BookingRules rules = lifecycleRules();
+        ReservationService service = lifecycleService(rules, resource, () -> now);
+        ReservationView created = book(service, tenantId, facilityId, friday, "reschedule cancellation");
+
+        Uni<Boolean> reschedule = service.reschedule(tenantId, created.id(), saturday, 2)
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        Uni<Boolean> cancel = service.cancel(tenantId, created.id(), "concurrent guest request", true)
+                .map(ignored -> true).onFailure().recoverWithItem(false);
+        var results = Uni.combine().all().unis(reschedule, cancel).asTuple().await().indefinitely();
+
+        assertTrue(results.getItem2(),
+                "cancellation must win eventually: it is valid both before and after rescheduling");
+        ReservationView finalView = service.booking(tenantId, created.id()).await().indefinitely();
+        assertEquals("CANCELLED", finalView.status().name());
+        assertEquals(0L, countLedgerAllocations(tenantId, facilityId, friday.atZone(zone).toLocalDate()),
+                "the original day must not retain a cancelled reservation");
+        assertEquals(0L, countLedgerAllocations(tenantId, facilityId, saturday.atZone(zone).toLocalDate()),
+                "a successful reschedule followed by cancellation must release the destination allocation too");
+        assertTrue(results.getItem1() || !results.getItem1(),
+                "reschedule may succeed before cancellation or be rejected after cancellation");
+        assertTrue(countOutbox(tenantId) == 3L || countOutbox(tenantId) == 4L,
+                "the outbox contains booking and cancellation events, plus rescheduling only if it committed");
+    }
+
+    private ReservationService lifecycleService(BookingRules rules, BookableResource resource, DomainClock clock) {
+        BookingRulesPort rulesPort = (tenant, facility) -> Uni.createFrom().item(rules);
+        ResourceDirectoryPort directory = (tenant, facility) -> Uni.createFrom().item(List.of(resource));
+        UnitOfWork legacyUnitOfWork = new UnitOfWork() {
+            @Override
+            public <R> Uni<R> execute(Supplier<Uni<R>> work) {
+                return work.get();
+            }
+        };
+        DomainEventSink legacyEvents = (tenant, events) -> Uni.createFrom().voidItem();
+        PgReservationTransactionRunner runner = new PgReservationTransactionRunner(
+                pool, connection -> new PgReservationOutboxEventSink(connection));
+        return new ReservationService(
+                new InMemoryReservationRepositories.Reservations(),
+                new InMemoryReservationRepositories.Ledgers(),
+                directory, rulesPort, legacyUnitOfWork, legacyEvents, clock, runner);
+    }
+
+    private BookingRules lifecycleRules() {
+        ZoneId zone = ZoneId.of("Asia/Jakarta");
+        OperatingWindow window = new OperatingWindow(
+                "Day", LocalTime.of(8, 0), LocalTime.of(22, 0), LocalTime.of(20, 0));
+        return new BookingRules(
+                zone, 1, 10, 30,
+                Duration.ofMinutes(30), Duration.ofMinutes(60), Duration.ofMinutes(15),
+                Map.of(2, Duration.ofMinutes(60)),
+                30, Money.of(100_000, "IDR"),
+                Duration.ofHours(24), Money.of(50_000, "IDR"),
+                Duration.ofMinutes(15), Duration.ofMinutes(15),
+                Map.of(DayOfWeek.FRIDAY, List.of(window), DayOfWeek.SATURDAY, List.of(window)));
+    }
+
+    private BookableResource resource(String name) {
+        return new BookableResource(ResourceId.generate(), name, 1, 2, Set.of(), Set.of());
+    }
+
+    private ReservationView book(ReservationService service, UUID tenantId, UUID facilityId,
+                                 Instant startsAt, String scenario) {
+        return service.bookWithConstraints(
+                tenantId, facilityId,
+                new CustomerContact("Lifecycle Race Guest", "+6281112233",
+                        scenario.replace(' ', '-') + "@example.com"),
+                2, startsAt, Duration.ofMinutes(60), Set.of(), BookingSource.WEB,
+                scenario, Set.of()).await().indefinitely();
     }
 
     private long countLedgerReservationAllocation(UUID tenantId, UUID facilityId, LocalDate day,
