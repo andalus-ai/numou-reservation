@@ -1,0 +1,34 @@
+# PostgreSQL integration verification
+
+## Scope
+
+The PostgreSQL integration tests are opt-in contract tests. They exercise the real PostgreSQL adapter and, where applicable, the application service with the transaction-bound repositories. They are intentionally excluded from the default fast unit-test run.
+
+Enable them with the `pg-integration` Maven profile from the matching Numou workspace, where the shared framework parent at `../core/framework/pom.xml` is available:
+
+```bash
+./mvnw -pl numou-reservation/reservation-adapter,numou-reservation/reservation-application -am -Ppg-integration test
+```
+
+If the workspace uses a different relative checkout layout or Maven wrapper, adjust the project selectors and use the workspace's canonical wrapper/toolchain. Quarkus Dev Services must be available to start PostgreSQL (normally through Docker); alternatively configure a dedicated test PostgreSQL endpoint. Do not point these tests at a developer or production database.
+
+## Current test coverage
+
+| Test | Contract exercised |
+| --- | --- |
+| `PgReservationTransactionRunnerIntegrationTest.failureAfterReservationLedgerIdempotencyAndOutboxWritesRollsBackEverything` | A deliberate failure after all four persistence writes leaves no reservation, ledger, idempotency key, or outbox row. |
+| `PgReservationTransactionRunnerIntegrationTest.concurrentSameKeyAndFingerprintConvergeOnOneCanonicalReservation` | Concurrent retries for the same tenant/key/fingerprint converge on one canonical reservation. |
+| `PgReservationTransactionRunnerIntegrationTest.concurrentSameKeyWithDifferentFingerprintsAllowsOnlyOneRequest` | A conflicting fingerprint cannot claim an already-used tenant/key. |
+| `PgReservationTransactionRunnerIntegrationTest.identicalIdempotencyKeysAreIsolatedAcrossTenants` | The same key can be independently used by different tenants; a third tenant cannot read either result. |
+| `PgReservationTransactionRunnerIntegrationTest.concurrentOverlappingBookingsCannotAllocateTheSameResourceTwice` | Competing allocations against one facility/day ledger cannot both win for the same capacity-one resource. |
+| `ReservationServicePostgresIntegrationTest.serviceCreateAndIdempotentReplayPersistOneReservationAllocationAndOutboxEvent` | The application booking path persists allocation and outbox events and does not duplicate them on replay. |
+
+The tests apply the production V1 migration to the test database. They use isolated random tenant identifiers and keys; nevertheless, test execution should use a disposable database.
+
+## Important interpretation
+
+A test being present is not evidence that it has passed. Record the exact Maven command, toolchain versions, PostgreSQL version, and CI run for the commit under review. The default Surefire configuration excludes `*IntegrationTest.java`; omitting `-Ppg-integration` does not run this contract suite.
+
+The concurrency tests currently exercise same-key idempotency and same-day allocation contention. Further hardening should cover concurrent cancellation/rescheduling, cross-day lock ordering under contention, stale aggregate-version rejection, outbox relay lease recovery, and tenant-isolation attempts against reservation and ledger IDs (not only idempotency keys).
+
+Do not declare production readiness until the workspace reactor build and this PostgreSQL profile pass in CI, the production migration strategy is exercised independently, and the host composition guarantees that reservation, ledger, idempotency, and outbox writes share one transaction-bound connection.
