@@ -3,7 +3,6 @@ package tech.kayys.numou.reservation.adapter.postgres;
 import io.smallrye.mutiny.Uni;
 import io.vertx.mutiny.pgclient.PgPool;
 import io.vertx.mutiny.sqlclient.Row;
-import io.vertx.mutiny.sqlclient.RowSet;
 import io.vertx.mutiny.sqlclient.SqlConnection;
 import io.vertx.mutiny.sqlclient.Tuple;
 
@@ -96,7 +95,7 @@ public final class PgReservationOutboxRecovery {
                                                     return connection.preparedQuery(INSERT_AUDIT_SQL)
                                                             .execute(Tuple.of(UUID.randomUUID(), tenantId, eventId,
                                                                     requestId, actor, rationale, previousAttempts))
-                                                            .map(ignored -> RecoveryResult.requeued(previousAttempts));
+                                                            .map(inserted -> RecoveryResult.requeued(previousAttempts,\n                                                                    inserted.iterator().next()\n                                                                            .getOffsetDateTime(\"created_at\").toInstant()));
                                                 });
                                     });
                         })
