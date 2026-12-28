@@ -50,6 +50,7 @@ class PgReservationOutboxRecoveryIntegrationTest {
                 "Broker credentials rotated; retry after repair").await().indefinitely();
 
         assertEquals(PgReservationOutboxRecovery.Status.REQUEUED, result.status());
+        assertNotNull(result.auditedAt());
         assertEquals(4, result.previousAttempts());
         assertEquals(1L, countAudit(tenantId, eventId));
         assertEquals(1L, countEventState(tenantId, eventId, "PENDING", 0));
