@@ -48,6 +48,7 @@ public final class PgReservationOutboxRecovery {
                 (audit_id, tenant_id, event_id, request_id, actor_id, action, reason,
                  previous_status, new_status, previous_attempts)
             VALUES ($1, $2, $3, $4, $5, 'REQUEUE', $6, 'DEAD', 'PENDING', $7)
+            RETURNING created_at
             """;
 
     private final PgPool pool;
@@ -139,8 +140,8 @@ public final class PgReservationOutboxRecovery {
 
     public record RecoveryResult(Status status, int previousAttempts, Instant auditedAt,
                                  String currentEventStatus) {
-        private static RecoveryResult requeued(int attempts) {
-            return new RecoveryResult(Status.REQUEUED, attempts, null, "PENDING");
+        private static RecoveryResult requeued(int attempts, Instant auditedAt) {
+            return new RecoveryResult(Status.REQUEUED, attempts, auditedAt, "PENDING");
         }
 
         private static RecoveryResult alreadyRequeued(int attempts, Instant auditedAt) {
