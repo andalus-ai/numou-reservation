@@ -30,14 +30,33 @@ class PgReservationOutboxRecoveryIntegrationTest {
     void applyProductionMigrations() throws Exception {
         for (String migration : List.of(
                 "V1__reservation_transactional_persistence.sql",
-                "V2__reservation_outbox_recovery_audit.sql",
-                "V3__reservation_outbox_recovery_audit_integrity.sql")) {
-            try (InputStream input = getClass().getResourceAsStream("/db/migration/" + migration)) {
-                if (input == null) throw new IllegalStateException("Migration not found: " + migration);
-                executeStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8));
-            }
+                "V2__reservation_outbox_recovery_audit.sql")) {
+            applyMigration(migration);
+        }
+        if (!migrationConstraintExists("uq_reservation_outbox_event_tenant_event")) {
+            applyMigration("V3__reservation_outbox_recovery_audit_integrity.sql");
+        }
+        if (!migrationTriggerExists("trg_reservation_outbox_recovery_audit_append_only")) {
+            throw new IllegalStateException("V3 recovery audit integrity trigger is missing");
         }
         recovery = new PgReservationOutboxRecovery(pool);
+    }
+
+    private void applyMigration(String migration) throws Exception {
+        try (InputStream input = getClass().getResourceAsStream("/db/migration/" + migration)) {
+            if (input == null) throw new IllegalStateException("Migration not found: " + migration);
+            executeStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+        }
+    }
+
+    private boolean migrationConstraintExists(String name) {
+        return pool.preparedQuery("SELECT count(*) AS total FROM pg_constraint WHERE conname = $1")
+                .execute(Tuple.of(name)).await().indefinitely().iterator().next().getLong("total") > 0;
+    }
+
+    private boolean migrationTriggerExists(String name) {
+        return pool.preparedQuery("SELECT count(*) AS total FROM pg_trigger WHERE tgname = $1 AND NOT tgisinternal")
+                .execute(Tuple.of(name)).await().indefinitely().iterator().next().getLong("total") > 0;
     }
 
     @Test
