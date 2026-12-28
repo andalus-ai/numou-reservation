@@ -96,7 +96,9 @@ public final class PgReservationOutboxRecovery {
                                                     return connection.preparedQuery(INSERT_AUDIT_SQL)
                                                             .execute(Tuple.of(UUID.randomUUID(), tenantId, eventId,
                                                                     requestId, actor, rationale, previousAttempts))
-                                                            .map(inserted -> RecoveryResult.requeued(previousAttempts,\n                                                                    inserted.iterator().next()\n                                                                            .getOffsetDateTime(\"created_at\").toInstant()));
+                                                            .map(inserted -> RecoveryResult.requeued(previousAttempts,
+                                                                    inserted.iterator().next()
+                                                                            .getOffsetDateTime("created_at").toInstant()));
                                                 });
                                     });
                         })
