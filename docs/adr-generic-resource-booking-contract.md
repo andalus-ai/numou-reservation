@@ -1,6 +1,6 @@
 # ADR: Generic resource-booking application contract
 
-- Status: Accepted for staged implementation
+- Status: Accepted; generic value objects implemented, aggregate/application integration pending
 - Date: 2026-12-28
 - Scope: Reservation public application contract and domain compatibility
 - Consumers: Rent and future appointment, mobility, equipment, venue, and other resource-booking capabilities
@@ -94,3 +94,19 @@ A consumer correlation reference is not an allocation token. If a workflow needs
 ## Consequences
 
 The generic contract can serve Rent and other domains without embedding their concepts in Reservation. The change is intentionally staged because the aggregate snapshot and published event shape are compatibility-sensitive. Rent integration remains blocked until the generic request and correlation-capable confirmation contract are implemented and verified.
+
+
+## Implementation progress
+
+### Completed
+
+- Added `CapacityDemand` with a positive quantity and normalized, bounded dimension identifier.
+- Added optional opaque `RequesterReference`; no customer contact or identity profile is embedded.
+- Added opaque `ConsumerCorrelationReference` for consumer workflow correlation. It is explicitly not a reservation ID, hold ID, or authorization token.
+- Added domain unit tests for normalization, bounds, invalid values, and null handling.
+
+### Deliberately not yet wired
+
+These value objects are not yet fields on `Reservation` or its snapshot, and the current allocator still consumes the legacy `PartySize` model. They must not be advertised as an operational generic booking API yet.
+
+The next implementation step is a versioned snapshot/restore evolution that can represent both legacy hospitality reservations and new generic reservations without fabricating a `CustomerContact`. Only after that compatibility boundary is tested should the generic application command and allocation path be enabled.
