@@ -1,6 +1,6 @@
 # ADR: Generic resource-booking application contract
 
-- Status: Accepted; generic value objects implemented, aggregate/application integration pending
+- Status: Accepted; generic value objects and snapshot envelope v1 implemented, generic aggregate/application integration pending
 - Date: 2026-12-28
 - Scope: Reservation public application contract and domain compatibility
 - Consumers: Rent and future appointment, mobility, equipment, venue, and other resource-booking capabilities
@@ -104,9 +104,12 @@ The generic contract can serve Rent and other domains without embedding their co
 - Added optional opaque `RequesterReference`; no customer contact or identity profile is embedded.
 - Added opaque `ConsumerCorrelationReference` for consumer workflow correlation. It is explicitly not a reservation ID, hold ID, or authorization token.
 - Added domain unit tests for normalization, bounds, invalid values, and null handling.
+- Added `VersionedReservationSnapshot` schema envelope (v1) and changed PostgreSQL writes to persist the envelope.
+- PostgreSQL restore accepts both the new envelope and pre-envelope legacy JSONB snapshots; existing legacy `Reservation.Snapshot` shape and migrations remain unchanged.
+- Added unit coverage for envelope version/payload validation.
 
 ### Deliberately not yet wired
 
-These value objects are not yet fields on `Reservation` or its snapshot, and the current allocator still consumes the legacy `PartySize` model. They must not be advertised as an operational generic booking API yet.
+The generic value objects are still not fields on `Reservation` and the current allocator still consumes the legacy `PartySize` model. The new envelope establishes schema versioning but currently carries the unchanged legacy payload only; it does not yet represent generic reservations.
 
-The next implementation step is a versioned snapshot/restore evolution that can represent both legacy hospitality reservations and new generic reservations without fabricating a `CustomerContact`. Only after that compatibility boundary is tested should the generic application command and allocation path be enabled.
+The next step is to extend the envelope with an additive v2 payload and implement a distinct generic aggregate state/factory without fabricating a `CustomerContact`. Legacy accessors and snapshot restore must remain safe for existing consumers. Only after those changes and round-trip tests should the generic application command and allocation path be enabled.
