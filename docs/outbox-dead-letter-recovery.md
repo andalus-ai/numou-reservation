@@ -35,28 +35,29 @@ The audit row does not duplicate the event payload or create a new event identit
 A successful requeue resets the delivery attempt counter so the configured relay
 retry budget can be applied again; the previous count remains in the audit row.
 
-## Required transaction algorithm
+## PostgreSQL adapter
 
-The PostgreSQL adapter must execute the following steps on one connection:
+`PgReservationOutboxRecovery` implements the persistence operation without
+introducing HTTP, authorization, or broker dependencies. Its `requeue` method:
 
-- Begin transaction.
-- Lock the tenant-scoped outbox row with `SELECT ... FOR UPDATE`.
-- Check for an existing audit row with the same tenant, event, and request ID.
-  If found, return the recorded result without another transition.
-- Require current status `DEAD`; never transition a published event.
-- Update that same row to `PENDING`, set `available_at` to database time,
-  clear lease fields, and reset attempts to zero.
-- Insert the recovery audit row.
-- Commit. Any audit insert failure must roll back the state change.
+- Requires tenant ID, event ID, request ID, actor ID, and a nonblank reason.
+- Locks the event using both tenant ID and event ID.
+- Returns `NOT_FOUND` for an event outside the tenant boundary.
+- Returns `ALREADY_REQUEUED` for a repeated request ID without resetting current
+  delivery progress or writing a second audit row.
+- Returns `NOT_DEAD` for events that are not currently dead-lettered.
+- Transitions `DEAD` to `PENDING`, resets attempts and lease/error state, and
+  inserts the audit row on the same transaction-bound connection.
+- Preserves the original event ID and never copies or modifies the payload.
 
-The row lock serializes competing recovery requests. The conditional state check
-also prevents a recovery command racing a relay transition from reviving an
-already-published event. Tenant scoping is required on every read and write.
+The event row lock serializes competing recovery requests. The status update and
+audit insert commit or roll back together. Authorization must be performed by the
+host before calling this adapter; the adapter does not treat an event identifier
+as proof of permission.
 
 ## Security and operational requirements
 
 - Authorization must be checked before listing or returning event metadata.
-- Actor ID, tenant ID, request ID, and a nonblank reason are mandatory.
 - Do not expose payloads or raw SQL errors in the initial operator API.
 - Inspection is paginated and ordered deterministically by occurrence time and
   event ID.
@@ -64,9 +65,17 @@ already-published event. Tenant scoping is required on every read and write.
 - Audit records are append-only evidence and must not be updated or deleted by
   application code; the V3 database trigger enforces this for ordinary SQL roles.
 
-## Verification gates
+## Verification
 
-M16 is not complete until PostgreSQL integration tests cover tenant isolation,
-unauthorized access, same-request idempotency, concurrent recovery, relay/recovery
-races, published-event rejection, and rollback when audit insertion fails. Runtime
-HTTP wiring and permission mapping must remain optional composition concerns.
+`PgReservationOutboxRecoveryIntegrationTest` exercises:
+
+- Successful dead-letter requeue and persisted audit metadata.
+- Same-request idempotency without resetting later delivery progress.
+- Cross-tenant attempts returning `NOT_FOUND` without changing the owner event.
+- Rejection of a published event.
+- Database rejection of audit-row mutation.
+
+The PostgreSQL suite remains opt-in through the `pg-integration` Maven profile.
+Further gates remain: concurrent recovery requests, relay/recovery race coverage,
+audit-insert rollback injection, authorization mapping in the host, and execution
+of the full migration chain in CI against PostgreSQL.

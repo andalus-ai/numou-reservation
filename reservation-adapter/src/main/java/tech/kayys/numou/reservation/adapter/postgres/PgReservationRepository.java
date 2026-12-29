@@ -8,6 +8,7 @@ import io.vertx.mutiny.sqlclient.Tuple;
 import tech.kayys.numou.reservation.domain.FacilityId;
 import tech.kayys.numou.reservation.domain.Reservation;
 import tech.kayys.numou.reservation.domain.ReservationId;
+import tech.kayys.numou.reservation.domain.VersionedReservationSnapshot;
 import tech.kayys.numou.reservation.spi.IdempotentReservationRepository;
 
 import java.time.Instant;
@@ -158,8 +159,16 @@ public final class PgReservationRepository implements IdempotentReservationRepos
     }
 
     private static Reservation restoreReservation(Row row) {
-        Reservation restored = Reservation.restore(asJsonObject(row.getValue("snapshot"))
-                .mapTo(Reservation.Snapshot.class));
+        JsonObject stored = asJsonObject(row.getValue("snapshot"));
+        Reservation.Snapshot snapshot;
+        if (stored.containsKey("schemaVersion")) {
+            VersionedReservationSnapshot envelope = stored.mapTo(VersionedReservationSnapshot.class);
+            snapshot = envelope.reservation();
+        } else {
+            // Backward compatibility for JSONB written before snapshot envelopes existed.
+            snapshot = stored.mapTo(Reservation.Snapshot.class);
+        }
+        Reservation restored = Reservation.restore(snapshot);
         restored.markStored(row.getLong("aggregate_version"));
         return restored;
     }
@@ -171,7 +180,9 @@ public final class PgReservationRepository implements IdempotentReservationRepos
                 (value == null ? "null" : value.getClass().getName()));
     }
 
-    private static String json(Object snapshot) { return JsonObject.mapFrom(snapshot).encode(); }
+    private static String json(Reservation.Snapshot snapshot) {
+        return JsonObject.mapFrom(VersionedReservationSnapshot.current(snapshot)).encode();
+    }
     private static OffsetDateTime offset(Instant instant) { return instant.atOffset(ZoneOffset.UTC); }
     private static void requireTenant(UUID tenantId) { Objects.requireNonNull(tenantId, "tenantId"); }
     private static void requireKey(String key) {
